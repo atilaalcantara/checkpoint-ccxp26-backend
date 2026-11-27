@@ -27,16 +27,17 @@ public sealed class AdminAuthTests(ApiFixture fixture)
     {
         var cache = new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions()));
         var invites = new PasskeyInvites(cache);
-        var token = await invites.Create(CancellationToken.None);
-        Assert.Single(await Task.WhenAll(Enumerable.Range(0, 16).Select(_ => invites.Take(token, CancellationToken.None))), used => used);
-        Assert.False(await invites.Take(token, CancellationToken.None));
+        var userId = Guid.NewGuid();
+        var token = await invites.Create(userId, CancellationToken.None);
+        Assert.Equal(userId, Assert.Single(await Task.WhenAll(Enumerable.Range(0, 16).Select(_ => invites.Take(token, CancellationToken.None))), used => used is not null));
+        Assert.Null(await invites.Take(token, CancellationToken.None));
     }
 
     [Fact]
     public async Task Invite_starts_webauthn_only_once()
     {
         var invites = fixture.Services.GetRequiredService<PasskeyInvites>();
-        var token = await invites.Create(CancellationToken.None);
+        var token = await invites.Create(Guid.Parse("5f3f0000-0000-4000-8000-000000000001"), CancellationToken.None);
         using var client = fixture.Server.CreateClient();
         var response = await client.PostAsJsonAsync("/api/admin/passkeys/register/options", new { token });
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
@@ -46,14 +47,31 @@ public sealed class AdminAuthTests(ApiFixture fixture)
     }
 
     [Fact]
+    public async Task Invite_registers_to_the_admin_who_created_it()
+    {
+        var userId = Guid.NewGuid();
+        await fixture.Execute("INSERT INTO checkpoint.admin_users(id,name) VALUES(@userId,@name)", new { userId, name = "HLG-invite-test" });
+        try
+        {
+            var token = await fixture.Services.GetRequiredService<PasskeyInvites>().Create(userId, CancellationToken.None);
+            using var client = fixture.Server.CreateClient();
+            var response = await client.PostAsJsonAsync("/api/admin/passkeys/invite/register/options", new { token });
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var json = await response.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>();
+            Assert.Equal("HLG-invite-test", json.GetProperty("user").GetProperty("name").GetString());
+        }
+        finally { await fixture.Execute("DELETE FROM checkpoint.admin_users WHERE id=@userId", new { userId }); }
+    }
+
+    [Fact]
     public async Task Invite_expires_after_five_minutes()
     {
         var clock = new TestClock();
         var cache = new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions { Clock = clock }));
         var invites = new PasskeyInvites(cache);
-        var token = await invites.Create(CancellationToken.None);
+        var token = await invites.Create(Guid.NewGuid(), CancellationToken.None);
         clock.UtcNow = clock.UtcNow.AddMinutes(6);
-        Assert.False(await invites.Take(token, CancellationToken.None));
+        Assert.Null(await invites.Take(token, CancellationToken.None));
     }
 
     [Fact]

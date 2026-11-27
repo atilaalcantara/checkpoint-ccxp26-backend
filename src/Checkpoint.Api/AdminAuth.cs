@@ -53,19 +53,21 @@ public static class AdminAuth
 
     private static async Task<IResult> CreateInvite(HttpContext ctx, PasskeyInvites invites, CancellationToken ct)
     {
-        if (!RecentlyAuthenticated(ctx.User) || ctx.User.FindFirstValue(ClaimTypes.NameIdentifier) != "5f3f0000-0000-4000-8000-000000000001") return Results.Unauthorized();
-        return Results.Ok(new { token = await invites.Create(ct), expiresInSeconds = 300 });
+        if (!RecentlyAuthenticated(ctx.User) || !Guid.TryParse(ctx.User.FindFirstValue(ClaimTypes.NameIdentifier), out var userId)) return Results.Unauthorized();
+        var hlg = HomologationPasskeys.Enabled(ctx.RequestServices.GetRequiredService<IHostEnvironment>(), ctx.RequestServices.GetRequiredService<IConfiguration>());
+        if (!hlg && userId != Guid.Parse("5f3f0000-0000-4000-8000-000000000001")) return Results.Unauthorized();
+        return Results.Ok(new { token = await invites.Create(userId, ct), expiresInSeconds = 300 });
     }
 
     private static async Task<IResult> RegisterOptions(HttpContext ctx, Store store, PasskeyInvites invites, IDistributedCacheChallenge challenges, [FromServices] IFido2 fido, [FromBody] InviteRequest request, CancellationToken ct)
     {
-        if (!await invites.Take(request.Token, ct)) return Results.Unauthorized();
-        var userId = Guid.Parse("5f3f0000-0000-4000-8000-000000000001");
+        var userId = await invites.Take(request.Token, ct);
+        if (userId is null) return Results.Unauthorized();
         await using var db = await store.Open(ct);
         var name = await db.QuerySingleOrDefaultAsync<string>(new CommandDefinition("SELECT name FROM checkpoint.admin_users WHERE id=@userId", new { userId }, cancellationToken: ct));
         if (name is null) return Results.Forbid();
         var options = fido.RequestNewCredential(new RequestNewCredentialParams {
-            User = new Fido2User { Id = userId.ToByteArray(), Name = name, DisplayName = name },
+            User = new Fido2User { Id = userId.Value.ToByteArray(), Name = name, DisplayName = name },
             AuthenticatorSelection = new AuthenticatorSelection { ResidentKey = ResidentKeyRequirement.Required, UserVerification = UserVerificationRequirement.Required },
             AttestationPreference = AttestationConveyancePreference.None
         });
@@ -76,8 +78,7 @@ public static class AdminAuth
     private static async Task<IResult> RegisterVerify(HttpContext ctx, Store store, IDistributedCacheChallenge challenges, [FromServices] IFido2 fido, [FromBody] AuthenticatorAttestationRawResponse response, CancellationToken ct)
     {
         var state = await challenges.Take(ctx, ct);
-        if (state is null || state.UserId != "register:5f3f0000-0000-4000-8000-000000000001") return Results.BadRequest(new { error = "Convite expirado. Solicite outro." });
-        var userId = Guid.Parse("5f3f0000-0000-4000-8000-000000000001");
+        if (state is null || !state.UserId.StartsWith("register:") || !Guid.TryParse(state.UserId[9..], out var userId)) return Results.BadRequest(new { error = "Convite expirado. Solicite outro." });
         try
         {
             var original = JsonSerializer.Deserialize<CredentialCreateOptions>(state.Options, WebJson.Options) ?? throw new InvalidOperationException();
@@ -136,18 +137,18 @@ public sealed class PasskeyInvites(IDistributedCache cache)
 {
     private readonly SemaphoreSlim consumeLock = new(1, 1);
     private static string Key(string token) => "admin-invite:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(token)));
-    public async Task<string> Create(CancellationToken ct)
+    public async Task<string> Create(Guid userId, CancellationToken ct)
     {
         var token = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
-        await cache.SetStringAsync(Key(token), "1", new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(5) }, ct);
+        await cache.SetStringAsync(Key(token), userId.ToString(), new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(5) }, ct);
         return token;
     }
-    public async Task<bool> Take(string? token, CancellationToken ct)
+    public async Task<Guid?> Take(string? token, CancellationToken ct)
     {
-        if (token is null || token.Length != 43 || token.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not '-' and not '_')) return false;
+        if (token is null || token.Length != 43 || token.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not '-' and not '_')) return null;
         var key = Key(token);
         await consumeLock.WaitAsync(ct);
-        try { var value = await cache.GetStringAsync(key, ct); await cache.RemoveAsync(key, ct); return value is not null; }
+        try { var value = await cache.GetStringAsync(key, ct); await cache.RemoveAsync(key, ct); return Guid.TryParse(value, out var userId) ? userId : null; }
         finally { consumeLock.Release(); }
     }
 }

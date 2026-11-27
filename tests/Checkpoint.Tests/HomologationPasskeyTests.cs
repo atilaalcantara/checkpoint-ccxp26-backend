@@ -20,8 +20,9 @@ public sealed class HomologationPasskeyTests
     public async Task Invite_is_single_use_even_under_concurrency()
     {
         var invites = new PasskeyInvites(new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions())));
-        var token = await invites.Create(CancellationToken.None);
-        Assert.Single(await Task.WhenAll(Enumerable.Range(0, 16).Select(_ => invites.Take(token, CancellationToken.None))), used => used);
+        var userId = Guid.NewGuid();
+        var token = await invites.Create(userId, CancellationToken.None);
+        Assert.Equal(userId, Assert.Single(await Task.WhenAll(Enumerable.Range(0, 16).Select(_ => invites.Take(token, CancellationToken.None))), used => used is not null));
     }
 
     private sealed class EnvironmentStub(string name) : IHostEnvironment
