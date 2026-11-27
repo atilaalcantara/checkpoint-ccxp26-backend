@@ -23,6 +23,7 @@ builder.Services.AddSingleton(services => NpgsqlDataSource.Create(WithTimeouts(C
 builder.Services.AddDbContext<MigrationDb>((services, options) => options.UseNpgsql(Connection(services), npgsql => npgsql.MigrationsHistoryTable("__EFMigrationsHistory", "checkpoint")));
 builder.Services.AddDistributedMemoryCache();
 builder.Services.AddSingleton<IDistributedCacheChallenge, DistributedCacheChallenge>();
+builder.Services.AddSingleton<PasskeyInvites>();
 builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme).AddCookie(options =>
 {
     options.Cookie.Name = "checkpoint.admin";

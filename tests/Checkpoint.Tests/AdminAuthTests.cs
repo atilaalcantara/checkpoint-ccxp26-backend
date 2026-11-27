@@ -1,8 +1,10 @@
 using System.Net;
+using System.Net.Http.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Caching.Distributed;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.DependencyInjection;
 using Checkpoint.Api;
 using Xunit;
 
@@ -12,12 +14,64 @@ namespace Checkpoint.Tests;
 public sealed class AdminAuthTests(ApiFixture fixture)
 {
     [Fact]
-    public async Task Registration_endpoints_are_removed_and_session_requires_authentication()
+    public async Task Invitation_and_session_require_authentication_and_registration_requires_invite()
     {
-        Assert.Equal(HttpStatusCode.NotFound, (await fixture.Client.PostAsync("/api/admin/passkeys/register/options", null)).StatusCode);
-        Assert.Equal(HttpStatusCode.NotFound, (await fixture.Client.PostAsync("/api/admin/passkeys/register/verify", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await fixture.Client.PostAsync("/api/admin/passkeys/invite", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await fixture.Client.PostAsJsonAsync("/api/admin/passkeys/register/options", new { token = "invalid" })).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await fixture.Client.GetAsync("/api/admin/auth/bootstrap-status")).StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, (await fixture.Client.GetAsync("/api/admin/auth/me")).StatusCode);
+    }
+
+    [Fact]
+    public async Task Invite_can_be_consumed_only_once_under_concurrency()
+    {
+        var cache = new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions()));
+        var invites = new PasskeyInvites(cache);
+        var token = await invites.Create(CancellationToken.None);
+        Assert.Single(await Task.WhenAll(Enumerable.Range(0, 16).Select(_ => invites.Take(token, CancellationToken.None))), used => used);
+        Assert.False(await invites.Take(token, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Invite_starts_webauthn_only_once()
+    {
+        var invites = fixture.Services.GetRequiredService<PasskeyInvites>();
+        var token = await invites.Create(CancellationToken.None);
+        using var client = fixture.Server.CreateClient();
+        var response = await client.PostAsJsonAsync("/api/admin/passkeys/register/options", new { token });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Contains("challenge", await response.Content.ReadAsStringAsync());
+        Assert.Contains(response.Headers.GetValues("Set-Cookie"), value => value.StartsWith("checkpoint.webauthn="));
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsJsonAsync("/api/admin/passkeys/register/options", new { token })).StatusCode);
+    }
+
+    [Fact]
+    public async Task Invite_expires_after_five_minutes()
+    {
+        var clock = new TestClock();
+        var cache = new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions { Clock = clock }));
+        var invites = new PasskeyInvites(cache);
+        var token = await invites.Create(CancellationToken.None);
+        clock.UtcNow = clock.UtcNow.AddMinutes(6);
+        Assert.False(await invites.Take(token, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Database_accepts_multiple_passkeys_for_the_same_admin()
+    {
+        var userId = Guid.NewGuid();
+        await fixture.Execute("INSERT INTO checkpoint.admin_users(id,name) VALUES(@userId,@name)", new { userId, name = $"test-{userId}" });
+        try
+        {
+            await fixture.Execute("INSERT INTO checkpoint.admin_passkeys(credential_id,user_id,public_key,user_handle) VALUES(@id1,@userId,@key,@handle),(@id2,@userId,@key,@handle)", new { userId, id1 = Guid.NewGuid().ToByteArray(), id2 = Guid.NewGuid().ToByteArray(), key = new byte[] { 1 }, handle = userId.ToByteArray() });
+            Assert.Equal(2L, await fixture.Query<long>("SELECT count(*) FROM checkpoint.admin_passkeys WHERE user_id=@userId", new { userId }));
+        }
+        finally { await fixture.Execute("DELETE FROM checkpoint.admin_passkeys WHERE user_id=@userId; DELETE FROM checkpoint.admin_users WHERE id=@userId", new { userId }); }
+    }
+
+    private sealed class TestClock : Microsoft.Extensions.Internal.ISystemClock
+    {
+        public DateTimeOffset UtcNow { get; set; } = DateTimeOffset.UtcNow;
     }
 
     [Fact]

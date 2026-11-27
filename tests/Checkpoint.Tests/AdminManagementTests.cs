@@ -31,6 +31,7 @@ public sealed class AdminManagementTests(ApiFixture fixture)
         client.DefaultRequestHeaders.Remove("Cookie");
         client.DefaultRequestHeaders.Add("Cookie", $"checkpoint.admin={cookie}; {antiforgeryCookie}");
         client.DefaultRequestHeaders.Add("X-CSRF-Token", token);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsync("/api/admin/passkeys/invite", null)).StatusCode);
         var create = await client.PostAsJsonAsync("/api/admin/polls", new { question = "Qual jogo?", a = "A", b = "B", active = true });
         Assert.Equal(HttpStatusCode.Created, create.StatusCode);
         var id = (await create.Content.ReadFromJsonAsync<IdResponse>())!.Id;

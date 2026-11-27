@@ -9,6 +9,14 @@ namespace Checkpoint.Api;
 public sealed class MigrationDb(DbContextOptions<MigrationDb> options) : DbContext(options);
 
 [DbContext(typeof(MigrationDb))]
+[Migration("202611110003_MultipleAdminPasskeys")]
+public sealed class MultipleAdminPasskeysMigration : Migration
+{
+    protected override void Up(MigrationBuilder migrationBuilder) => migrationBuilder.Sql("DROP INDEX checkpoint.admin_passkeys_one_per_admin; CREATE INDEX admin_passkeys_by_admin ON checkpoint.admin_passkeys(user_id);");
+    protected override void Down(MigrationBuilder migrationBuilder) => throw new NotSupportedException("Multiple passkeys cannot be reduced automatically.");
+}
+
+[DbContext(typeof(MigrationDb))]
 [Migration("202611110002_AdminManagement")]
 public sealed class AdminManagementMigration : Migration
 {

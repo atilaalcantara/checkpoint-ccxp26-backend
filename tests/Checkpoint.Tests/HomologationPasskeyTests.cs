@@ -7,12 +7,23 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Caching.Distributed;
+using Microsoft.Extensions.Options;
 using Xunit;
 
 namespace Checkpoint.Tests;
 
 public sealed class HomologationPasskeyTests
 {
+    [Fact]
+    public async Task Invite_is_single_use_even_under_concurrency()
+    {
+        var invites = new PasskeyInvites(new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions())));
+        var token = await invites.Create(CancellationToken.None);
+        Assert.Single(await Task.WhenAll(Enumerable.Range(0, 16).Select(_ => invites.Take(token, CancellationToken.None))), used => used);
+    }
+
     private sealed class EnvironmentStub(string name) : IHostEnvironment
     {
         public string EnvironmentName { get; set; } = name;
@@ -78,8 +89,12 @@ public sealed class HomologationPasskeyTests
         Assert.Contains("no-store", response.Headers.CacheControl!.ToString());
         var config = await response.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal(enabled, config.GetProperty("publicPasskeyRegistrationEnabled").GetBoolean());
-        var options = await client.PostAsync("/api/admin/passkeys/register/options", null);
-        Assert.Equal(enabled ? HttpStatusCode.OK : HttpStatusCode.NotFound, options.StatusCode);
+        var options = enabled
+            ? await client.PostAsync("/api/admin/passkeys/register/options", null)
+            : await client.PostAsJsonAsync("/api/admin/passkeys/register/options", new { token = "invalid" });
+        Assert.Equal(enabled ? HttpStatusCode.OK : HttpStatusCode.Unauthorized, options.StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsync("/api/admin/passkeys/invite", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsJsonAsync("/api/admin/passkeys/invite/register/options", new { token = "invalid" })).StatusCode);
         if (enabled)
         {
             var json = await options.Content.ReadFromJsonAsync<JsonElement>();
